@@ -57,31 +57,13 @@ def generate_enhanced_tensorboard_outputs(model, dat, config: ExperimentConfig, 
     # Generate predictions
     y_pred = model.predict(train)
     
-    # Merge predictions back into dataset
-    claim_nos_dedup = train["claim_no"].drop_duplicates()
-    claim_nos = train["claim_no"]
-    
-    if(len(claim_nos) == len(y_pred)):
-        pred_df = pd.DataFrame({
-            "claim_no": claim_nos.values,
-            "pred_claims": y_pred
-        })
-    elif(len(claim_nos_dedup) == len(y_pred)):
-        pred_df = pd.DataFrame({
-            "claim_no": claim_nos_dedup.values,
-            "pred_claims": y_pred
-        })
-    else:
-        print("Length of predictions does not match number of claim numbers.")
+    # Match Make3D's sorted group keys, even for shuffled input claims.
+    ids = train["claim_no"].drop_duplicates().sort_values()
+    pred_df = pd.DataFrame({"claim_no": ids.to_numpy(), "pred_claims": y_pred})
+    train_pred = train.drop(columns="pred_claims", errors="ignore").merge(
+        pred_df, on="claim_no", how="left", validate="many_to_one"
+    )
 
-    print(pred_df.shape)
-
-
-    if "pred_claims" in train.columns:
-        train = train.drop(columns=["pred_claims"])
-    
-    train_pred = train.merge(pred_df, on="claim_no", how="left")
-    
     # Feature engineering for analysis
     train_pred["log_pred_claims"] = train_pred["pred_claims"].apply(lambda x: np.log(x+1))
     train_pred["log_actual"] = train_pred[youtput].apply(lambda x: np.log(x+1))
@@ -104,10 +86,10 @@ def generate_enhanced_tensorboard_outputs(model, dat, config: ExperimentConfig, 
             X_transformed = feature_pipeline.transform(train_features)
             
             # Convert to tensor
-            X_tensor = torch.tensor(X_transformed, dtype=torch.float32)
+            X_tensor = torch.as_tensor(X_transformed, dtype=torch.float32)
             
             # Create SHAP explainer
-            background_data = create_background_dataset(X_tensor, n_samples=100)
+            background_data = X_tensor  # Select length-matched references inside ShapExplainer.
             feature_names = config['data'].features
             shap_explainer = ShapExplainer(nn_model, background_data, feature_names)
             
