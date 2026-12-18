@@ -30,10 +30,10 @@ import shap
 from utils.config import load_config_from_yaml
 from utils.neural_networks import TabularNetRegressor, FeedForwardNet, ColumnKeeper
 from utils.data_engineering import load_data, process_data_davide
-from utils.valuation import KEYS, comparison_rows, valuation_frame
+from utils.valuation import KEYS, comparison_rows, ultimate_summary, valuation_frame
 from utils.excel import save_df_to_excel
 from utils.charts import chart_epoch_loss, chart_dual_QQ
-from utils.shap import create_background_dataset  
+
 
 
 # Load from YAML file
@@ -509,13 +509,11 @@ fig.show()
 feature_names_FFNN = features 
 best_model_FFNN = model_ffnn_detailed["model"]
 
-X_processed_FFNN = model_ffnn_detailed["zero_to_one_2"].transform(
-    model_ffnn_detailed["scaler"].transform(nn_train)
-)
-
-X_tensor_processed_FFNN = torch.from_numpy(X_processed_FFNN).to(best_model_FFNN.device)
-background_data_FFNN = create_background_dataset(X_tensor_processed_FFNN, n_samples=1000)
-X_processed_1000_FFNN = background_data_FFNN.cpu().numpy()
+# Keep one set of source positions across FFNN and GBM explanations.
+shap_rows = nn_train.sample(n=min(len(nn_train), config["training"].shap_max_samples),
+                            random_state=SEED)
+sample_ffnn = model_ffnn_detailed[:-1].transform(shap_rows)
+background_ffnn = sample_ffnn[:config["training"].shap_background_samples]
 
 
 def predict_fn_log(X):
@@ -532,8 +530,8 @@ def predict_fn_log(X):
 
 # SHAP
 
-explainer_FFNN = shap.KernelExplainer(predict_fn_log, X_processed_1000_FFNN)
-shap_values_FFNN = explainer_FFNN.shap_values(X_processed_1000_FFNN)
+explainer_FFNN = shap.KernelExplainer(predict_fn_log, background_ffnn)
+shap_values_FFNN = explainer_FFNN.shap_values(sample_ffnn)
 
 
 
@@ -552,7 +550,7 @@ print(shap_df_FFNN.head(10))
 
 # Plot 
 plt.figure(figsize=(14, 10))
-shap.summary_plot(shap_values_FFNN, X_processed_1000_FFNN, 
+shap.summary_plot(shap_values_FFNN, sample_ffnn, 
                  feature_names=feature_names_FFNN, show=False)
 plt.title('SHAP Feature Importance - Neural Network', fontsize=16)
 plt.tight_layout()
@@ -560,7 +558,7 @@ plt.show()
 
 # Bar plot
 plt.figure(figsize=(12, 8))
-shap.summary_plot(shap_values_FFNN, X_processed_1000_FFNN, 
+shap.summary_plot(shap_values_FFNN, sample_ffnn, 
                  feature_names=feature_names_FFNN, plot_type="bar", show=False)
 plt.title('SHAP Feature Importance (Bar Plot)', fontsize=16)
 plt.tight_layout()
@@ -569,30 +567,17 @@ plt.show()
 
 # GBM SHAP
 
-def create_sample_dataset(X: pd.DataFrame, n_samples: int = 100):
-    """
-    Create background dataset for SHAP explainer from training data.
-    """
-    if X.shape[0] > n_samples:
-        SEED = 42 
-        rng = np.random.default_rng(SEED) 
-        
-        indices = rng.choice(X.shape[0], size=n_samples, replace=False)
-        return X.iloc[indices]  # Changed from X[indices] to X.iloc[indices]
-    else:
-        return X
-
-nn_train_1000 = create_sample_dataset(nn_train, 1000)
+# Use the very same sampled observations for both models.
 
 
 best_model_GBM = gradient_boosting["gbm"].best_estimator_
-X_processed_GBM = gradient_boosting["keep"].transform(nn_train_1000)
+X_processed_GBM = gradient_boosting["keep"].transform(shap_rows)
 
 # SHAP expaliner creation
 explainer_GBM = shap.Explainer(best_model_GBM, X_processed_GBM)
 
 # SHAP Calculation
-shap_values_GBM = explainer_GBM(X_processed_GBM)  # Prime 1000 osservazioni
+shap_values_GBM = explainer_GBM(X_processed_GBM)
 
 plt.figure(figsize=(10, 8))
 shap.summary_plot(shap_values_GBM, X_processed_GBM, show=False)
@@ -609,32 +594,26 @@ plt.show()
 
 # SHAP waterfalll for first obs
 
-# 1. Generate the explanation for the first observation
-# We use the explainer you already created
-first_obs_processed = X_processed_1000_FFNN[0:1] # Keep as 2D array
-shap_values_single = explainer_FFNN.shap_values(first_obs_processed)
-
-# 2. Manually create the Explanation object
-# KernelExplainer.shap_values returns a list for multi-output or a numpy array.
-# We need to extract the base value (expected_value) from the explainer.
+# Display exactly the transformed observation whose log prediction was explained.
 exp = shap.Explanation(
-    values=shap_values_single[0], 
-    base_values=explainer_FFNN.expected_value, 
-    data=X_processed_FFNN[0], 
-    feature_names=feature_names_FFNN
+    values=shap_values_FFNN[0],
+    base_values=explainer_FFNN.expected_value,
+    data=sample_ffnn[0],
+    feature_names=feature_names_FFNN,
 )
+np.testing.assert_allclose(exp.base_values + exp.values.sum(),
+                           predict_fn_log(sample_ffnn[:1])[0], atol=1e-5)
 
-# 3. Plot the waterfall
 plt.figure(figsize=(10, 6))
 shap.plots.waterfall(exp, show=False)
-plt.title('SHAP FFNN Waterfall prediction plot for row 0')
+plt.title('FFNN log prediction for the first sampled observation')
 plt.tight_layout()
 plt.show()
 
 
 # Waterfall plot for the first observation
 shap.plots.waterfall(shap_values_GBM[0], show=False)
-plt.title('SHAP GBM Waterfall prediction plot for row 0 ')
+plt.title('GBM raw log prediction for the first sampled observation')
 plt.tight_layout()
 plt.show()
 
@@ -713,21 +692,10 @@ print(granular_predictions.head())
 #
 #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-# need to change this to be better paids vs ults etc.
+# Positive reserve errors indicate forecasts above observed outstanding payments.
+df_ultimate_summary = ultimate_summary(granular_predictions, cutoff)
 
-
-# Filter for test data only (the part of the triangle we are predicting)
-#test_data = granular_predictions[granular_predictions['train_ind'] == False].copy()
-
-df_ultimate_summary = granular_predictions.groupby('occurrence_period').agg({
-    'paid_to_valn_date': 'sum',
-    'actual_payment_incremental': 'sum',
-    'chain_ladder_prediction_incremental': 'sum',
-    'ffnn_prediction_incremental': 'sum',
-    'gbm_prediction_incremental': 'sum'
-}).reset_index()
-
-df_ultimate_summary
+print(df_ultimate_summary)
 
 #
 ## Individual Claim Level Loss

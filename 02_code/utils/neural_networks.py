@@ -109,6 +109,7 @@ class TabularNetRegressor(BaseEstimator, RegressorMixin):
         seed = 42,
         config = None,
         writer = None,
+        sequence_mask=False,
         init_extra=None,
         **kwargs
     ):
@@ -161,6 +162,7 @@ class TabularNetRegressor(BaseEstimator, RegressorMixin):
             shap_log_frequency (int): Frequency of SHAP logging (every N epochs)
         """
         
+        self.sequence_mask = sequence_mask
         self.module = module
         self.criterion = criterion
         self.max_iter = max_iter
@@ -230,7 +232,8 @@ class TabularNetRegressor(BaseEstimator, RegressorMixin):
     def fit(self, X, y):
         # The main fit logic is in partial_fit
         # We will try a few times if numbers explode because NN's are finicky and we are doing CV
-        n_input = X.shape[-1]
+        # Make3D appends a validity channel, never a learned feature.
+        n_input = X.shape[-1] - int(self.sequence_mask)
         n_output = 1 if y.ndim == 1 else y.shape[-1]
         self.init_bias_calc = np.log(y.mean()).astype(np.float32)
         self.setup_module(n_input=n_input, n_output=n_output)
@@ -290,7 +293,7 @@ class TabularNetRegressor(BaseEstimator, RegressorMixin):
         if self.enable_shap and self.shap_explainer is None:
             try:
                 # Create background dataset for SHAP
-                background_data = create_background_dataset(X_tensor, n_samples=100)
+                background_data = X_tensor if self.sequence_mask else create_background_dataset(X_tensor, n_samples=100)
                 feature_names = self.config['data'].features
                 self.shap_explainer = ShapExplainer(self.module_, background_data, feature_names)
                 if self.verbose > 0:
@@ -430,7 +433,7 @@ class TabularNetRegressor(BaseEstimator, RegressorMixin):
                             #sample_indices = np.random.choice(len(X_tensor), sample_size, replace=False)
                             sample_indices = rng.choice(len(X_tensor_batch), sample_size, replace=False)
                             
-                            X_sample = X_tensor[sample_indices]
+                            X_sample = X_tensor_batch[sample_indices]
                             
                             # Add debug prints before SHAP explanation
                             print(f"Background data shape: {background_data.shape}")
@@ -565,6 +568,22 @@ class TabularNetRegressor(BaseEstimator, RegressorMixin):
 
 
 
+def _last_payment(layer, x):
+    """Select the last real state of a right-padded, unidirectional sequence."""
+    if x.shape[-1] == layer.input_size:
+        # Dense, unpadded inputs, including equal-length SHAP batches.
+        return layer(x)[0][:, -1, :]
+    if x.shape[-1] != layer.input_size + 1:
+        raise ValueError("Unexpected sequence feature count")
+    mask = x[..., -1]
+    lengths = mask.sum(dim=1).long()
+    steps = torch.arange(x.size(1), device=x.device)
+    if (lengths == 0).any() or not torch.equal(mask, steps[None, :] < lengths[:, None]):
+        raise ValueError("Expected one or more valid payments followed by right padding")
+    states, _ = layer(x[..., :-1])
+    return states[torch.arange(len(x), device=x.device), lengths - 1]
+
+
 class BasicLogGRU(nn.Module):
     """
     This BasicLogGRU class is a neural network for insurance claims reserving that predicts ultimate claim amounts using sequential payment data. Here's what each part does:
@@ -601,7 +620,7 @@ class BasicLogGRU(nn.Module):
     --------------
     1 GRU Processing: h, _ = self.gru(x)
         Processes entire sequence, returns all hidden states
-    2 Last Time Step: h = h[:, -1, :]
+    2 Last valid payment (before padding)
         Takes only the final hidden state (most recent information)
     3 Apply Regularization: Batch norm → Dropout
     4 Log Link: torch.exp(self.linear(h))
@@ -654,11 +673,7 @@ class BasicLogGRU(nn.Module):
             self.linear.bias.data.fill_(init_bias)
     
     def forward(self, x):
-        # GRU forward pass
-        h, _ = self.gru(x)
-        
-        # Take the last output from the sequence
-        h = h[:, -1, :]
+        h = _last_payment(self.gru, x)
         
         # Apply batch normalization if enabled
         if self.batch_norm:
@@ -712,11 +727,7 @@ class BasicLogLSTM(nn.Module):
             self.linear.bias.data.fill_(init_bias)
     
     def forward(self, x):
-        # LSTM forward pass
-        h, _ = self.lstm(x)
-        
-        # Take the last output from the sequence
-        h = h[:, -1, :]
+        h = _last_payment(self.lstm, x)
         
         # Apply batch normalization if enabled
         if self.batch_norm:
@@ -770,11 +781,7 @@ class BasicLogRNN(nn.Module):
             self.linear.bias.data.fill_(init_bias)
     
     def forward(self, x):
-        # RNN forward pass
-        h, _ = self.rnn(x)
-        
-        # Take the last output from the sequence
-        h = h[:, -1, :]
+        h = _last_payment(self.rnn, x)
         
         # Apply batch normalization if enabled
         if self.batch_norm:
@@ -964,38 +971,21 @@ class ColumnKeeper(BaseEstimator, TransformerMixin):
 
         
 class Make3D(BaseEstimator, TransformerMixin):
-    """
-    What the class is designed to do:
-    This transformer converts tabular claims data into 3D tensors suitable for recurrent neural networks (like GRU/LSTM). Here's the process:
+    """Group by claim and append a validity bit before right padding.
 
-    Groups data by claim: Each claim has multiple rows (time sequence)
-    Converts to tensors: Each group becomes a PyTorch tensor
-    Pads sequences: Claims have different lengths, so shorter sequences are padded to match the longest
-
-    Why this transformation is needed:
-    Sequential data: Claims develop over time with multiple payments
-    RNN input format: RNNs expect 3D input: (batch_size, sequence_length, num_features)
-    Variable lengths: Different claims have different numbers of payments, requiring padding
-    
-    Example output shape:
-    If you have 100 claims, max 20 time steps, and 5 features, the output tensor would be (100, 20, 5).
-
-    This transformer is essential for preparing your claims data for the GRU model that predicts ultimate claim amounts based on payment history.
+    Use sequence_mask=True on the downstream TabularNetRegressor. A real
+    payment can have all zero features after scaling.
     """
 
     def __init__(self, data_cols):
-        self.features = data_cols
+        self.data_cols = data_cols
 
     def fit(self, X, y=None):
-        # No fitting necessary; return self
         return self
 
     def transform(self, X):
-        # Group by 'claim_no'
-        grouped = X.groupby('claim_no')
-        # Convert each group to a tensor
-        X_tensors = [torch.tensor(group[self.features].values, dtype=torch.float32) for _, group in grouped]
-        # Pad sequences to the same length
-        X_padded = pad_sequence(X_tensors, batch_first=True)
-        return X_padded
-
+        sequences = []
+        for _, group in X.groupby("claim_no", sort=True):
+            values = torch.as_tensor(group[self.data_cols].to_numpy(), dtype=torch.float32)
+            sequences.append(torch.cat([values, values.new_ones(len(group), 1)], dim=1))
+        return pad_sequence(sequences, batch_first=True)

@@ -109,7 +109,8 @@ model_NN = Pipeline(
         ('zero_to_one', preprocessor),       # Important! Standardize deep learning inputs.
         ('3Dtensor', Make3D(features)),
         ("model", TabularNetRegressor(
-            BasicLogGRU, 
+            BasicLogGRU,
+            sequence_mask=True,
             #n_input=nfeatures, 
             n_hidden=config['model'].n_hidden, 
             #n_output=config['model'].n_output, 
@@ -238,7 +239,7 @@ y_pred=model_NN.predict(test)
 y_predx=model_NN.predict(testx)
 
 #merge y_pred back into dat for each claim
-claim_nos = test["claim_no"].drop_duplicates()
+claim_nos = test["claim_no"].drop_duplicates().sort_values()
 pred_df = pd.DataFrame({
     "claim_no": claim_nos.values,
     "pred_claims": y_pred
@@ -247,14 +248,14 @@ pred_df = pd.DataFrame({
 if "pred_claims" in test.columns:
     dat = dat.drop(columns=["pred_claims"])
 
-test_pred = test.merge(pred_df, on="claim_no", how="left")
+test_pred = test.merge(pred_df, on="claim_no", how="left", validate="many_to_one")
 
 test_pred["log_pred_claims"]=test_pred["pred_claims"].apply(lambda x: np.log(x+1))
 test_pred["log_actual"]=test_pred[youtput].apply(lambda x: np.log(x+1))
 
-test_pred["rpt_delay"]=np.ceil(train_pred.notidel).astype(int)
+test_pred["rpt_delay"]=np.ceil(test_pred.notidel).astype(int)
 
-test_pred["diff"]=test_pred[youtput]-train_pred["pred_claims"]
+test_pred["diff"]=test_pred[youtput]-test_pred["pred_claims"]
 test_pred["diffp"]=(test_pred[youtput]-test_pred["pred_claims"])/test_pred[youtput]
 
 save_df_to_excel(test_pred, df_name="pred_test", filename=log_filename, mode='a')
@@ -291,7 +292,7 @@ fig, ax = create_actual_vs_expected_plot(
 # QQ plot
 #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 test_pred["pred_claims_20cile"] = pd.qcut(test_pred["pred_claims"], 20, labels=False, duplicates='drop')
-X_sum = test_pred.groupby("pred_claims_20cile").agg("mean").reset_index()
+X_sum = test_pred.groupby("pred_claims_20cile").mean(numeric_only=True).reset_index()
 
 # QQ - Test
 fig, ax  = create_actual_vs_expected_plot(

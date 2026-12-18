@@ -56,3 +56,31 @@ def comparison_rows(data, forecasts, cutoff):
     if not np.isfinite(rows[PREDICTIONS + ["payment_size"]].to_numpy()).all():
         raise ValueError("Non-finite forecast or payment in model comparison")
     return rows
+
+
+def ultimate_summary(rows, cutoff):
+    """Reconcile observed cash and future incremental forecasts by origin.
+
+    Historical fitted values are ignored, even if supplied by a caller.
+    Actuals cover the same development grid as the forecasts.
+    """
+    if rows.duplicated(KEYS).any() or rows[KEYS + ["occurrence_period"]].isna().any().any():
+        raise ValueError("Expected unique, complete claim-period keys and origins")
+    amounts = rows["actual_payment_incremental"].astype(float)
+    if not np.isfinite(amounts).all():
+        raise ValueError("Missing or non-finite actual payment")
+    future = rows.payment_period > cutoff
+    origin = rows.occurrence_period
+    paid = amounts.where(~future, 0).groupby(origin).sum()
+    summary = paid.to_frame("paid_to_valn_date")
+    summary["actual_outstanding"] = amounts.where(future, 0).groupby(origin).sum()
+    summary["actual_ultimate"] = paid + summary["actual_outstanding"]
+    for model in ("chain_ladder", "ffnn", "gbm"):
+        increments = rows[f"{model}_prediction_incremental"].where(future, 0).astype(float)
+        if not np.isfinite(increments).all():
+            raise ValueError(f"Missing or non-finite future increment for {model}")
+        outstanding = increments.groupby(origin).sum()
+        summary[f"{model}_outstanding"] = outstanding
+        summary[f"{model}_ultimate"] = paid + outstanding
+        summary[f"{model}_reserve_error"] = outstanding - summary["actual_outstanding"]
+    return summary.reset_index()

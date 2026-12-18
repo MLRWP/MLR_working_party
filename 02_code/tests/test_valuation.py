@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 
 from utils.data_engineering import process_data_davide
-from utils.valuation import KEYS, PREDICTIONS, comparison_rows, valuation_frame
+from utils.valuation import KEYS, PREDICTIONS, comparison_rows, ultimate_summary, valuation_frame
 
 
 def processed_claims(later_payment=5):
@@ -72,3 +72,29 @@ class ValuationTests(unittest.TestCase):
                 comparison_rows(data, invalid, 40)
         with self.assertRaises(ValueError):
             comparison_rows(data.assign(cl_incr_prediction=np.nan), forecasts, 40)
+
+
+class UltimateTests(unittest.TestCase):
+    def test_paid_plus_only_future_increments_by_origin(self):
+        rows = pd.DataFrame({
+            "claim_no": [1, 1, 1, 2, 2, 3],
+            "payment_period": [39, 40, 41, 40, 42, 40],
+            "occurrence_period": [10, 10, 10, 10, 10, 20],
+            "actual_payment_incremental": [60, 40, 25, 10, 5, 12],
+            "ffnn_prediction_incremental": [900, 900, 30, 900, 4, 900],
+            "gbm_prediction_incremental": [800, 800, 23, 800, 5, 800],
+            "chain_ladder_prediction_incremental": [700, 700, 20, 700, 10, 700],
+        }).sample(frac=1, random_state=42)
+        result = ultimate_summary(rows, 40).set_index("occurrence_period")
+        self.assertEqual(result.loc[10, "paid_to_valn_date"], 110)
+        self.assertEqual(result.loc[10, "actual_ultimate"], 140)
+        for model, outstanding in [("ffnn", 34), ("gbm", 28), ("chain_ladder", 30)]:
+            self.assertEqual(result.loc[10, f"{model}_outstanding"], outstanding)
+            self.assertEqual(result.loc[10, f"{model}_ultimate"], 110 + outstanding)
+            self.assertEqual(result.loc[10, f"{model}_reserve_error"], outstanding - 30)
+            self.assertEqual(result.loc[20, f"{model}_ultimate"], 12)
+        with self.assertRaises(ValueError):
+            ultimate_summary(pd.concat([rows, rows]), 40)
+        rows.loc[rows.payment_period == 41, "gbm_prediction_incremental"] = np.nan
+        with self.assertRaises(ValueError):
+            ultimate_summary(rows, 40)
