@@ -39,7 +39,6 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
-from torch.utils.tensorboard import SummaryWriter
 from torch.autograd import Variable
 
 
@@ -59,7 +58,6 @@ from sklearn.model_selection import GridSearchCV, RandomizedSearchCV, Predefined
 # Local imports
 from utils.config import ExperimentConfig, load_config_from_yaml
 from utils.data_engineering import load_data, process_data, create_train_test_datasets
-from utils.tensorboard import generate_enhanced_tensorboard_outputs, create_actual_vs_expected_plot
 from utils.excel import save_df_to_excel
 from utils.shap import ShapExplainer, log_shap_explanations, create_background_dataset  
 
@@ -77,7 +75,6 @@ pd.options.display.float_format = '{:,.2f}'.format
 
 matplotlib.use('Agg')  # Set non-interactive backend
 
-writer = SummaryWriter()  
 
 class TabularNetRegressor(BaseEstimator, RegressorMixin):
     def __init__(
@@ -230,6 +227,9 @@ class TabularNetRegressor(BaseEstimator, RegressorMixin):
         
 
     def fit(self, X, y):
+        if hasattr(self.writer, "log_params"):
+            keys = ("max_iter", "max_lr", "n_hidden", "l1_penalty", "weight_decay", "dropout", "seed")
+            self.writer.log_params({key: getattr(self, key) for key in keys})
         # The main fit logic is in partial_fit
         # We will try a few times if numbers explode because NN's are finicky and we are doing CV
         # Make3D appends a validity channel, never a learned feature.
@@ -367,17 +367,15 @@ class TabularNetRegressor(BaseEstimator, RegressorMixin):
                 print(f"Epoch: {epoch} Train RMSE: {rmse.data.tolist()} Train Loss: {full_train_loss}")
 
 
-                # Tensorboard logging
+                # Experiment logging
                 if self.writer is not None:
-                    #expected = y_pred.detach().cpu().numpy()
-                    expected = y_pred.detach().numpy()
-                    ln_expected = np.log(expected + 1e-8)  # Add small epsilon to avoid log(0)
-                    #ln_actual = np.log(y_tensor_batch.detach().cpu().numpy() + 1e-8)
-                    ln_actual = np.log(y_tensor_batch + 1e-8)
-                    #diff = y_tensor_batch.detach().cpu().numpy() - expected
-                    diff = y_tensor_batch - expected
-                    
-                    # Tensorboard logging - basic metrics
+                    expected = y_pred.detach().cpu().numpy()
+                    actual = y_tensor_batch.detach().cpu().numpy()
+                    ln_expected = np.log(expected + 1e-8)
+                    ln_actual = np.log(actual + 1e-8)
+                    diff = actual - expected
+
+                    # Experiment logging - basic metrics
                     self.writer.add_scalar("Loss", loss, epoch)
                     
                     # Learning rate logging
@@ -390,13 +388,12 @@ class TabularNetRegressor(BaseEstimator, RegressorMixin):
                         if param.grad is not None:
                             self.writer.add_histogram(f'{name}.grad', param.grad, epoch)
 
-                    #Tensorboard
                     self.writer.add_scalar("RMSE", rmse, epoch)
                     self.writer.add_histogram('Expected', expected, epoch)
                     self.writer.add_histogram('Diff', diff, epoch)
 
                     fig, ax = plt.subplots()
-                    ax.scatter(y_tensor_batch, expected)
+                    ax.scatter(actual, expected)
                     ax.set_xlabel('Actual', fontsize=15)
                     ax.set_ylabel('Expected', fontsize=15)
                     ax.set_title('A vs E')               
@@ -413,7 +410,7 @@ class TabularNetRegressor(BaseEstimator, RegressorMixin):
                     if (epoch==self.max_iter-1):
                         for name, param in self.module_.named_parameters():    
                             # Convert parameter tensor to numpy array and flatten it
-                            param_np = param.detach().numpy().flatten()
+                            param_np = param.detach().cpu().numpy().flatten()
                             fig, ax = plt.subplots()
                             ax.bar(range(len(param_np)), param_np)
                             ax.set_title(f'Parameters/{name}')

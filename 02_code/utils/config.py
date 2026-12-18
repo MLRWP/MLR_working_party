@@ -12,6 +12,12 @@ import yaml
 from pathlib import Path
 
 
+def validate_logging_backend(backend):
+    """Reject typos before loading data or running cross-validation."""
+    if backend not in ("tensorboard", "mlflow"):
+        raise ValueError(f"logging_backend must be 'tensorboard' or 'mlflow', got {backend!r}")
+
+
 def create_dynamic_dataclass(class_name: str, fields_dict: Dict[str, Any]) -> Type:
     """
     Dynamically creates a dataclass with attributes defined by the keys 
@@ -162,8 +168,10 @@ class ExperimentConfig:
     model: ModelConfig = None
     training: TrainingConfig = None
     tensorboard: TensorboardConfig = None
+    logging_backend: str = "tensorboard"
     
     def __post_init__(self):
+        validate_logging_backend(self.logging_backend)
         if self.run_timestamp is None:
             self.run_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             
@@ -192,6 +200,7 @@ def load_dynamic_configs(config_dict):
     Dynamically creates dataclasses from the config dictionary.
     """
     
+    validate_logging_backend(config_dict.get("logging_backend", "tensorboard"))
     instantiated_configs = {}
     
     for class_name, fields_dict in config_dict.items():
@@ -231,6 +240,7 @@ def load_config_from_dict(config_dict: dict) -> ExperimentConfig:
     
     # Create main config
     experiment_config = ExperimentConfig(
+        logging_backend=config_dict.get("logging_backend", "tensorboard"),
         experiment_name=config_dict.get('experiment_name'),
         run_timestamp=config_dict.get('run_timestamp'),
         data=data_config,
@@ -295,6 +305,7 @@ def save_config_to_yaml(config: ExperimentConfig, yaml_path: str) -> None:
     # Convert dataclass to dictionary
     config_dict = {
         'experiment_name': config.experiment_name,
+        "logging_backend": config.logging_backend,
         'run_timestamp': config.run_timestamp,
         'data': {
             'data_dir': config.data.data_dir,

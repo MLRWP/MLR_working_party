@@ -10,7 +10,7 @@ import plotly.io as pio
 
 # PyTorch imports
 import torch
-from torch.utils.tensorboard import SummaryWriter
+from utils.tracking import create_writer
 
 
 # Scikit-learn imports
@@ -54,8 +54,6 @@ rng = np.random.default_rng(SEED)
 timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 run_name = f"FFNN_vs_GBM_experiment_NJC_{timestamp}"  # Customize as needed
 
-# Initialize TensorBoard writer
-writer = SummaryWriter(log_dir=f"runs/{run_name}")
 log_filename = f"logs/{run_name}.xlsx"
 
 
@@ -260,7 +258,7 @@ def build_ffnn_pipeline(model):
     )
 
 
-# Don't log to tensorboard in CV (because sklearn can't pickle the writer object)
+# Don't log in CV (because sklearn can't pickle the writer object)
 # Don't use n_jobs >1 as sklearn can't read from utils when parallelizing
 model_ffnn_detailed = build_ffnn_pipeline(
     RandomizedSearchCV(
@@ -303,37 +301,38 @@ config['training'].enable_shap
 config['tensorboard'].shap_log_frequency
 config['training'].nn_iter
 
-# Refit best model for longer iters
-model_ffnn_detailed = build_ffnn_pipeline(
-    TabularNetRegressor(
-        FeedForwardNet, 
-        l1_penalty=bst_det["l1_penalty"],
-        weight_decay=bst_det["weight_decay"],  
-        n_hidden=bst_det["n_hidden"],   
-        dropout=bst_det["dropout"],                             
-        max_iter=config['training'].nn_iter, 
-        max_lr=bst_det["max_lr"],                
-        batch_function=claim_sampler if use_batching_logic else None,                
-        rebatch_every_iter=config['training'].mdn_iter/10,  # takes over 1s to resample so iterate a few epochs per resample,
-        enable_shap=config['training'].enable_shap,
-        shap_log_frequency=config['tensorboard'].shap_log_frequency,
-        device = "cpu",
-        seed=SEED,
-        config = config,
-        writer=writer,  # TensorBoard writer                
+with create_writer(config, run_name) as writer:
+    # Refit best model for longer iters
+    model_ffnn_detailed = build_ffnn_pipeline(
+        TabularNetRegressor(
+            FeedForwardNet,
+            l1_penalty=bst_det["l1_penalty"],
+            weight_decay=bst_det["weight_decay"],
+            n_hidden=bst_det["n_hidden"],
+            dropout=bst_det["dropout"],
+            max_iter=config['training'].nn_iter,
+            max_lr=bst_det["max_lr"],
+            batch_function=claim_sampler if use_batching_logic else None,
+            rebatch_every_iter=config['training'].mdn_iter/10,  # takes over 1s to resample so iterate a few epochs per resample,
+            enable_shap=config['training'].enable_shap,
+            shap_log_frequency=config['tensorboard'].shap_log_frequency,
+            device = "cpu",
+            seed=SEED,
+            config = config,
+            writer=writer,
+        )
     )
-)
 
-if use_batching_logic:
-    model_ffnn_detailed.fit(
-        nn_train_full,
-        nn_train_full.loc[:, ["payment_size"]]
-    )
-else: 
-    model_ffnn_detailed.fit(
-        nn_train,
-        nn_train.loc[:, ["payment_size"]]
-    )
+    if use_batching_logic:
+        model_ffnn_detailed.fit(
+            nn_train_full,
+            nn_train_full.loc[:, ["payment_size"]]
+        )
+    else:
+        model_ffnn_detailed.fit(
+            nn_train,
+            nn_train.loc[:, ["payment_size"]]
+        )
 
 
 
