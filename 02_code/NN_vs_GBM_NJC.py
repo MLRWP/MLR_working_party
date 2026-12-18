@@ -30,6 +30,7 @@ import shap
 from utils.config import load_config_from_yaml
 from utils.neural_networks import TabularNetRegressor, FeedForwardNet, ColumnKeeper
 from utils.data_engineering import load_data, process_data_davide
+from utils.valuation import KEYS, comparison_rows, valuation_frame
 from utils.excel import save_df_to_excel
 from utils.charts import chart_epoch_loss, chart_dual_QQ
 from utils.shap import create_background_dataset  
@@ -44,7 +45,7 @@ pprint.pprint(config)
 pd.options.display.float_format = '{:,.2f}'.format
 
 # Ensure matplotlib uses the positron backend for interactive plots
-matplotlib.use('module://positron.matplotlib_backend') # Or 'inline' if using a notebook console
+matplotlib.use('Agg')  # Headless script, notebook sets its own backend
 
 SEED = config['training'].seed 
 rng = np.random.default_rng(SEED) 
@@ -158,18 +159,18 @@ assert list(b - a) == []
 assert list(a - b) == []
 
 nn_train_full = all_data.loc[all_data.train_ind == 1].loc[lambda df: ~np.isnan(df.payment_period_as_at)]        # Filter out invalid payment period as at
-nn_test = all_data.loc[all_data.train_ind == 0].loc[lambda df: df.payment_period_as_at==(config['data'].cutoff + 1)].fillna(0)       # As at balance date
+cutoff = config['data'].cutoff
+nn_test = valuation_frame(dat, cutoff)
+# Keep realised payments separate from the model inputs.
+forecast_results = nn_test[KEYS].merge(
+    dat[KEYS + ["payment_size"]], on=KEYS, how="left", validate="one_to_one"
+)
 features = data_cols + ["backdate_periods"]
 
 nn_train = nn_train_full.groupby(["claim_no", "development_period"]).sample(n=1, random_state=42)
 nn_train.index.size == dat[dat.train_ind==1].index.size
 
-nn_dat = pd.concat([nn_train.assign(train_ind=True), nn_test.assign(train_ind=False)])
-# Run below instead to not use these ideas for now:
-# nn_train = dat.loc[dat.train_ind == 1]
-# nn_test = dat.loc[dat.train_ind == 0]
 
-features = data_cols + ["backdate_periods"]
 
 
 #Sampling to reduce increase in batch size due to data augmentation
@@ -266,6 +267,7 @@ model_ffnn_detailed = build_ffnn_pipeline(
         TabularNetRegressor(FeedForwardNet, device="cpu"),
         parameters_nn,
         n_jobs=1,  # Run in parallel (small model)
+        scoring="neg_root_mean_squared_error",
         n_iter=config['training'].cv_runs, # Models train slowly, so try only a few models
         cv=RollingOriginSplit(5,5).split(groups=nn_train.payment_period),
         random_state=42
@@ -338,17 +340,8 @@ else:
 # Access the model data
 regressor_model = model_ffnn_detailed["model"]
 
-# Assuming you have your test data loaded and handled correctly
-if use_batching_logic:
-    X_test = nn_test
-    y_test = nn_test.loc[:, ["payment_size"]]
-else: 
-    X_test = nn_test
-    y_test = nn_test.loc[:, ["payment_size"]]
-
-
-# 2. Trasforma i dati di test usando solo i passaggi di pre-processing della pipeline
-
+X_test = nn_test[features]
+y_test = forecast_results[["payment_size"]]
 
 transformer_pipeline = Pipeline(
     steps=[
@@ -394,32 +387,24 @@ fig.show()
 
 # QQ plot for test set
 
-# Function to make a dataset with train payments and test predictions, and resulting triangle
-def make_pred_set_and_triangle(individual_model, train, test):
-    dat_model_pred = pd.concat(
-        [
-            train,
-            test.assign(payment_size = individual_model.predict(test))
-        ], 
-        axis="rows"
-    )
-    dat_model_pred["payment_size_cumulative"] = (
-        dat_model_pred[["claim_no", "payment_size"]].groupby('claim_no').cumsum()
-    )
+# Use actual historical cash and only fixed-date predictions for the future.
+forecast_results["pred_ffnn_claims"] = model_ffnn_detailed.predict(X_test)
+dat_ffnn_det_pred = pd.concat([
+    dat.loc[dat.payment_period <= cutoff, KEYS + ["occurrence_period", "development_period", "payment_size"]],
+    nn_test[KEYS + ["occurrence_period", "development_period"]].assign(
+        payment_size=forecast_results["pred_ffnn_claims"]
+    ),
+], ignore_index=True).sort_values(KEYS)
+dat_ffnn_det_pred["payment_size_cumulative"] = (
+    dat_ffnn_det_pred.groupby("claim_no")["payment_size"].cumsum()
+)
+triangle_ffnn_detailed = (
+    dat_ffnn_det_pred.groupby(
+        ["occurrence_period", "development_period", "payment_period"], as_index=False
+    )[["payment_size_cumulative", "payment_size"]].sum()
+)
 
-    triangle_model_ind = (dat_model_pred
-        .groupby(["occurrence_period", "development_period", "payment_period"], as_index=False)
-        .agg({"payment_size_cumulative": "sum", "payment_size": "sum"})
-        .sort_values(by=["occurrence_period", "development_period"])
-    )
-
-    return dat_model_pred, triangle_model_ind
-
-
-dat_ffnn_det_pred, triangle_ffnn_detailed = make_pred_set_and_triangle(model_ffnn_detailed, nn_train, nn_test)
-
-dat["pred_ffnn_claims"] = model_ffnn_detailed.predict(dat)
-test_data = dat.loc[dat.train_ind == 0].copy()
+test_data = forecast_results.copy()
 test_data["pred_ffnn_claims_quantile"] = pd.qcut(test_data["pred_ffnn_claims"], 5000, labels=False, duplicates='drop')  # Group the test set predictions into 5000 quantiles
 X_sum_test = test_data.groupby("pred_ffnn_claims_quantile").agg("mean").reset_index()  # Calculate the mean for each quantile in the test set
 
@@ -457,6 +442,7 @@ gradient_boosting = Pipeline(
                   HistGradientBoostingRegressor(verbose=1),
                   parameters_gbm,
                   n_jobs=-1, # Run in parallel
+                  scoring="neg_root_mean_squared_error",
                   n_iter=config['training'].cv_runs, # Models train slowly, so try only a few models
                   cv=RollingOriginSplit(5,5).split(groups=nn_train.payment_period),
                   random_state=0)),
@@ -501,9 +487,8 @@ fig = chart_epoch_loss(
 fig.show()
 
 
-dat["pred_gbm_claims"] = gradient_boosting.predict(dat)
-
-test_data = dat.loc[dat.train_ind == 0].copy()
+forecast_results["pred_gbm_claims"] = gradient_boosting.predict(X_test)
+test_data = forecast_results.copy()
 test_data["pred_gbm_claims_quantile"] = pd.qcut(test_data["pred_gbm_claims"], 5000, labels=False, duplicates='drop') # Group the test set predictions into 1000 quantiles
 X_sum_test = test_data.groupby("pred_gbm_claims_quantile").agg("mean").reset_index() # Calculate the mean for each quantile in the test set
 
@@ -700,7 +685,8 @@ dat_with_cl['cl_cumulative_prediction'] = dat_with_cl['cl_ultimate_prediction'] 
 dat_with_cl['cl_incr_prediction'] = dat_with_cl['cl_cumulative_prediction'] - dat_with_cl.groupby('claim_no')['cl_cumulative_prediction'].shift(1).fillna(0)
 
 
-# Create the final granular dataset with all predictions
+# Compare identical reported claims and periods for every model.
+dat_with_cl = comparison_rows(dat_with_cl, forecast_results, cutoff)
 granular_predictions = dat_with_cl[[
     'claim_no', 'occurrence_period', 'development_period',
     'payment_period', 'payment_size', 'train_ind',
@@ -717,7 +703,7 @@ granular_predictions['paid_to_valn_date'] = granular_predictions['actual_payment
 granular_predictions.loc[granular_predictions['train_ind'] == False, 'paid_to_valn_date'] = 0
 
 print("Final Granular Dataset with All Model Predictions:")
-display(granular_predictions.head())
+print(granular_predictions.head())
 
 
 
@@ -792,10 +778,10 @@ else:
     }, index=['Total RMSE'])
 
     print("\n## Overall Performance Summary\n")
-    display(total_rmse)
+    print(total_rmse)
 
 print("## RMSE by Occurrence Period (on test data)\n")
-display(rmse_by_period)
+print(rmse_by_period)
 
 #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #
