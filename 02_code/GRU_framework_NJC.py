@@ -16,7 +16,7 @@ from datetime import datetime
 
 # PyTorch imports
 
-from torch.utils.tensorboard import SummaryWriter
+from utils.tracking import create_writer
 
 # Scikit-learn imports
 from sklearn.compose import ColumnTransformer
@@ -53,8 +53,6 @@ rng = np.random.default_rng(SEED)
 timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 run_name = f"GRU_experiment_NJC_{timestamp}"  # Customize as needed
 
-# Initialize TensorBoard writer
-writer = SummaryWriter(log_dir=f"runs/{run_name}")
 log_filename = f"logs/{run_name}.xlsx"
 
 #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -120,7 +118,6 @@ model_NN = Pipeline(
             device=config['model'].device,
             seed=SEED,
             config = config,
-            writer = writer
         ))
     ]
 )
@@ -132,7 +129,6 @@ model_NN = Pipeline(
 #
 #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-#def train_model(model, trainx, y_train, config: ExperimentConfig, writer: SummaryWriter):
 def train_model(model, trainx, y_train):
     """
     Train the neural network model with timing.
@@ -158,220 +154,222 @@ def train_model(model, trainx, y_train):
     return model, elapsed_time
 
 # Train the model
-trained_model, training_time = train_model(model_NN, trainx, y_train)
+with create_writer(config, run_name) as writer:
+    model_NN.set_params(model__writer=writer)
+    trained_model, training_time = train_model(model_NN, trainx, y_train)
 
-#~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-# Log outputs to tensorboard
-# Generate enhanced outputs
-#~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    # Log experiment outputs
+    # Generate enhanced outputs
+    #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-dat_train = dat.loc[(dat.train_ind_time == 1) & (dat.train_ind == 1) & (dat.train_settled == 1)]
+    dat_train = dat.loc[(dat.train_ind_time == 1) & (dat.train_ind == 1) & (dat.train_settled == 1)]
 
-train_pred = generate_enhanced_tensorboard_outputs(trained_model, dat_train, config, writer=writer)
+    train_pred = generate_enhanced_tensorboard_outputs(trained_model, dat_train, config, writer=writer)
 
-save_df_to_excel(train_pred, df_name="pred_train", filename=log_filename, mode='a')
+    save_df_to_excel(train_pred, df_name="pred_train", filename=log_filename, mode='a')
 
-y_pred=trained_model.predict(trainx)
+    y_pred=trained_model.predict(trainx)
 
-save_df_to_excel(pd.DataFrame(y_pred, columns=['prediction']), df_name="y_pred_train", filename=log_filename, mode='a')
+    save_df_to_excel(pd.DataFrame(y_pred, columns=['prediction']), df_name="y_pred_train", filename=log_filename, mode='a')
 
-#~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-# Create plots TRAIN
-#~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    # Create plots TRAIN
+    #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-# AvsE all - Train
-fig, ax = create_actual_vs_expected_plot(
-    train_pred, youtput, "pred_claims", 
-    'Train AvsE all history', 
-    writer, 'AvsE all Train'
-)
-
-
-
-# Logged AvsE all - Train
-fig, ax = create_actual_vs_expected_plot(
-    train_pred, "log_actual", "log_pred_claims", 
-    'Logged Train AvsE All History', 
-    writer, 'AvsE Logged All Train',
-    max_val=20
-)
-
-# AvsE Ult - Train
-dat_byclaim = train_pred.groupby("claim_no").last()
-fig, ax = create_actual_vs_expected_plot(
-    dat_byclaim, "claim_size", "pred_claims", 
-    'Train AvsE Ult only', 
-    writer, 'AvsE Ult only Train'
-)
-
-
-#~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-# QQ plot
-#~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-train_pred["pred_claims_20cile"] = pd.qcut(train_pred["pred_claims"], 20, labels=False, duplicates='drop')
-#X_sum = train_pred.groupby("pred_claims_20cile").agg("mean").reset_index()
-X_sum = train_pred.groupby("pred_claims_20cile").mean(numeric_only=True).reset_index()
-
-# QQ - Train
-fig, ax  = create_actual_vs_expected_plot(
-    X_sum, "claim_size", "pred_claims", 
-    'Train QQ plot 20', 
-    writer, 'QQ plot Train'
-)
-
-# Logged QQ - Train
-fig, ax  = create_actual_vs_expected_plot(
-    X_sum, "log_actual", "log_pred_claims", 
-    'Logged Train QQ plot 20', 
-    writer, 'QQ plot Logged Train'
-)
-
-
-#~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-# Create plots TEST
-#~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-test = (dat.loc[(dat.test_ind_time == 1) & (dat.train_ind == 0) & (dat.train_settled == 0)])
-
-youtput="claim_size"
-y_pred=model_NN.predict(test)
-
-y_predx=model_NN.predict(testx)
-
-#merge y_pred back into dat for each claim
-claim_nos = test["claim_no"].drop_duplicates().sort_values()
-pred_df = pd.DataFrame({
-    "claim_no": claim_nos.values,
-    "pred_claims": y_pred
-})
-
-if "pred_claims" in test.columns:
-    dat = dat.drop(columns=["pred_claims"])
-
-test_pred = test.merge(pred_df, on="claim_no", how="left", validate="many_to_one")
-
-test_pred["log_pred_claims"]=test_pred["pred_claims"].apply(lambda x: np.log(x+1))
-test_pred["log_actual"]=test_pred[youtput].apply(lambda x: np.log(x+1))
-
-test_pred["rpt_delay"]=np.ceil(test_pred.notidel).astype(int)
-
-test_pred["diff"]=test_pred[youtput]-test_pred["pred_claims"]
-test_pred["diffp"]=(test_pred[youtput]-test_pred["pred_claims"])/test_pred[youtput]
-
-save_df_to_excel(test_pred, df_name="pred_test", filename=log_filename, mode='a')
-
-#~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-# Create plots TEST
-#~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-# AvsE all - Test
-create_actual_vs_expected_plot(
-    test_pred, youtput, "pred_claims", 
-    'Test AvsE all history', 
-    writer, 'AvsE all Test'
-)
-
-# Logged AvsE all - Test
-fig, ax = create_actual_vs_expected_plot(
-    test_pred, "log_actual", "log_pred_claims", 
-    'Logged Test AvsE All History', 
-    writer, 'AvsE Logged All Test',
-    max_val=20
-)
-
-# AvsE Ult - Test
-dat_byclaim = test_pred.groupby("claim_no").last()
-fig, ax = create_actual_vs_expected_plot(
-    dat_byclaim, "claim_size", "pred_claims", 
-    'Test AvsE Ult only', 
-    writer, 'AvsE Ult only Test'
-)
-
-
-#~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-# QQ plot
-#~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-test_pred["pred_claims_20cile"] = pd.qcut(test_pred["pred_claims"], 20, labels=False, duplicates='drop')
-X_sum = test_pred.groupby("pred_claims_20cile").mean(numeric_only=True).reset_index()
-
-# QQ - Test
-fig, ax  = create_actual_vs_expected_plot(
-    X_sum, "claim_size", "pred_claims", 
-    'Test QQ plot 20', 
-    writer, 'QQ plot Test'
-)
-
-# Logged QQ - Test
-fig, ax  = create_actual_vs_expected_plot(
-    X_sum, "log_actual", "log_pred_claims", 
-    'Logged Test QQ plot 20', 
-    writer, 'QQ plot Logged Test'
-)
+    # AvsE all - Train
+    fig, ax = create_actual_vs_expected_plot(
+        train_pred, youtput, "pred_claims",
+        'Train AvsE all history',
+        writer, 'AvsE all Train'
+    )
 
 
 
-#~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#
-# Occurrence date plots
-#
-#~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    # Logged AvsE all - Train
+    fig, ax = create_actual_vs_expected_plot(
+        train_pred, "log_actual", "log_pred_claims",
+        'Logged Train AvsE All History',
+        writer, 'AvsE Logged All Train',
+        max_val=20
+    )
 
-datTrainUlt=train_pred.groupby("claim_no").last()
-datTestUlt=test_pred.groupby("claim_no").last()
-
-datTrain_occ = datTrainUlt.groupby("occurrence_period").agg({youtput: "sum", "pred_claims": "sum"})
-datTest_occ = datTestUlt.groupby("occurrence_period").agg({youtput: "sum", "pred_claims": "sum"})
-
-plt.figure()
-
-plt.plot(datTrain_occ.index, datTrain_occ[youtput])
-plt.plot(datTrain_occ.index, datTrain_occ.pred_claims)
-
-plt.plot(datTest_occ.index, datTest_occ[youtput])
-plt.plot(datTest_occ.index, datTest_occ.pred_claims)
-
-fig, ax = plt.subplots()
-ax.plot(datTrain_occ.index, datTrain_occ[youtput], linestyle='--', label='Train Actual')
-ax.plot(datTrain_occ.index, datTrain_occ.pred_claims, linestyle='--', label='Train Expected')
-ax.plot(datTest_occ.index, datTest_occ[youtput], label='Test Actual')
-ax.plot(datTest_occ.index, datTest_occ.pred_claims, label='Test Expected')
-ax.set_yscale("log") 
-ax.set_xlabel('Occurrence period', fontsize=15)
-ax.set_ylabel('Total Ultimate claims', fontsize=15)
-ax.set_title('by Occurrence Period')     
-ax.legend()
-writer.add_figure('by Occur Period', fig)
+    # AvsE Ult - Train
+    dat_byclaim = train_pred.groupby("claim_no").last()
+    fig, ax = create_actual_vs_expected_plot(
+        dat_byclaim, "claim_size", "pred_claims",
+        'Train AvsE Ult only',
+        writer, 'AvsE Ult only Train'
+    )
 
 
+    #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    # QQ plot
+    #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    train_pred["pred_claims_20cile"] = pd.qcut(train_pred["pred_claims"], 20, labels=False, duplicates='drop')
+    #X_sum = train_pred.groupby("pred_claims_20cile").agg("mean").reset_index()
+    X_sum = train_pred.groupby("pred_claims_20cile").mean(numeric_only=True).reset_index()
 
-#~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#
-# Development date plots
-#
-#~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    # QQ - Train
+    fig, ax  = create_actual_vs_expected_plot(
+        X_sum, "claim_size", "pred_claims",
+        'Train QQ plot 20',
+        writer, 'QQ plot Train'
+    )
 
-datTrain_dev = train_pred.groupby("development_period").agg({youtput: "sum", "pred_claims": "sum"})
-datTest_dev = test_pred.groupby("development_period").agg({youtput: "sum", "pred_claims": "sum"})
-
-plt.figure()
-
-plt.plot(datTrain_dev.index, datTrain_dev[youtput])
-plt.plot(datTrain_dev.index, datTrain_dev.pred_claims)
-
-plt.plot(datTest_dev.index, datTest_dev[youtput])
-plt.plot(datTest_dev.index, datTest_dev.pred_claims)
+    # Logged QQ - Train
+    fig, ax  = create_actual_vs_expected_plot(
+        X_sum, "log_actual", "log_pred_claims",
+        'Logged Train QQ plot 20',
+        writer, 'QQ plot Logged Train'
+    )
 
 
-fig, ax = plt.subplots()
-ax.plot(datTrain_dev.index, datTrain_dev[youtput], linestyle='--', label='Train Actual')
-ax.plot(datTrain_dev.index, datTrain_dev.pred_claims, linestyle='--', label='Train Expected')
-ax.plot(datTest_dev.index, datTest_dev[youtput], label='Test Actual')
-ax.plot(datTest_dev.index, datTest_dev.pred_claims, label='Test Expected')
-ax.set_xlabel('Development period', fontsize=15)
-ax.set_ylabel('Total claims', fontsize=15)
-ax.set_title('by Devevelopment Period')     
-ax.legend()
-writer.add_figure('by Dev Period', fig)
+    #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    # Create plots TEST
+    #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+    test = (dat.loc[(dat.test_ind_time == 1) & (dat.train_ind == 0) & (dat.train_settled == 0)])
+
+    youtput="claim_size"
+    y_pred=model_NN.predict(test)
+
+    y_predx=model_NN.predict(testx)
+
+    #merge y_pred back into dat for each claim
+    claim_nos = test["claim_no"].drop_duplicates().sort_values()
+    pred_df = pd.DataFrame({
+        "claim_no": claim_nos.values,
+        "pred_claims": y_pred
+    })
+
+    if "pred_claims" in test.columns:
+        dat = dat.drop(columns=["pred_claims"])
+
+    test_pred = test.merge(pred_df, on="claim_no", how="left", validate="many_to_one")
+
+    test_pred["log_pred_claims"]=test_pred["pred_claims"].apply(lambda x: np.log(x+1))
+    test_pred["log_actual"]=test_pred[youtput].apply(lambda x: np.log(x+1))
+
+    test_pred["rpt_delay"]=np.ceil(test_pred.notidel).astype(int)
+
+    test_pred["diff"]=test_pred[youtput]-test_pred["pred_claims"]
+    test_pred["diffp"]=(test_pred[youtput]-test_pred["pred_claims"])/test_pred[youtput]
+
+    save_df_to_excel(test_pred, df_name="pred_test", filename=log_filename, mode='a')
+
+    #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    # Create plots TEST
+    #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+    # AvsE all - Test
+    create_actual_vs_expected_plot(
+        test_pred, youtput, "pred_claims",
+        'Test AvsE all history',
+        writer, 'AvsE all Test'
+    )
+
+    # Logged AvsE all - Test
+    fig, ax = create_actual_vs_expected_plot(
+        test_pred, "log_actual", "log_pred_claims",
+        'Logged Test AvsE All History',
+        writer, 'AvsE Logged All Test',
+        max_val=20
+    )
+
+    # AvsE Ult - Test
+    dat_byclaim = test_pred.groupby("claim_no").last()
+    fig, ax = create_actual_vs_expected_plot(
+        dat_byclaim, "claim_size", "pred_claims",
+        'Test AvsE Ult only',
+        writer, 'AvsE Ult only Test'
+    )
+
+
+    #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    # QQ plot
+    #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    test_pred["pred_claims_20cile"] = pd.qcut(test_pred["pred_claims"], 20, labels=False, duplicates='drop')
+    X_sum = test_pred.groupby("pred_claims_20cile").mean(numeric_only=True).reset_index()
+
+    # QQ - Test
+    fig, ax  = create_actual_vs_expected_plot(
+        X_sum, "claim_size", "pred_claims",
+        'Test QQ plot 20',
+        writer, 'QQ plot Test'
+    )
+
+    # Logged QQ - Test
+    fig, ax  = create_actual_vs_expected_plot(
+        X_sum, "log_actual", "log_pred_claims",
+        'Logged Test QQ plot 20',
+        writer, 'QQ plot Logged Test'
+    )
+
+
+
+    #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    #
+    # Occurrence date plots
+    #
+    #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+    datTrainUlt=train_pred.groupby("claim_no").last()
+    datTestUlt=test_pred.groupby("claim_no").last()
+
+    datTrain_occ = datTrainUlt.groupby("occurrence_period").agg({youtput: "sum", "pred_claims": "sum"})
+    datTest_occ = datTestUlt.groupby("occurrence_period").agg({youtput: "sum", "pred_claims": "sum"})
+
+    plt.figure()
+
+    plt.plot(datTrain_occ.index, datTrain_occ[youtput])
+    plt.plot(datTrain_occ.index, datTrain_occ.pred_claims)
+
+    plt.plot(datTest_occ.index, datTest_occ[youtput])
+    plt.plot(datTest_occ.index, datTest_occ.pred_claims)
+
+    fig, ax = plt.subplots()
+    ax.plot(datTrain_occ.index, datTrain_occ[youtput], linestyle='--', label='Train Actual')
+    ax.plot(datTrain_occ.index, datTrain_occ.pred_claims, linestyle='--', label='Train Expected')
+    ax.plot(datTest_occ.index, datTest_occ[youtput], label='Test Actual')
+    ax.plot(datTest_occ.index, datTest_occ.pred_claims, label='Test Expected')
+    ax.set_yscale("log")
+    ax.set_xlabel('Occurrence period', fontsize=15)
+    ax.set_ylabel('Total Ultimate claims', fontsize=15)
+    ax.set_title('by Occurrence Period')
+    ax.legend()
+    writer.add_figure('by Occur Period', fig)
+
+
+
+    #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    #
+    # Development date plots
+    #
+    #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+    datTrain_dev = train_pred.groupby("development_period").agg({youtput: "sum", "pred_claims": "sum"})
+    datTest_dev = test_pred.groupby("development_period").agg({youtput: "sum", "pred_claims": "sum"})
+
+    plt.figure()
+
+    plt.plot(datTrain_dev.index, datTrain_dev[youtput])
+    plt.plot(datTrain_dev.index, datTrain_dev.pred_claims)
+
+    plt.plot(datTest_dev.index, datTest_dev[youtput])
+    plt.plot(datTest_dev.index, datTest_dev.pred_claims)
+
+
+    fig, ax = plt.subplots()
+    ax.plot(datTrain_dev.index, datTrain_dev[youtput], linestyle='--', label='Train Actual')
+    ax.plot(datTrain_dev.index, datTrain_dev.pred_claims, linestyle='--', label='Train Expected')
+    ax.plot(datTest_dev.index, datTest_dev[youtput], label='Test Actual')
+    ax.plot(datTest_dev.index, datTest_dev.pred_claims, label='Test Expected')
+    ax.set_xlabel('Development period', fontsize=15)
+    ax.set_ylabel('Total claims', fontsize=15)
+    ax.set_title('by Devevelopment Period')
+    ax.legend()
+    writer.add_figure('by Dev Period', fig)
 
 
 #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -22,3 +22,7 @@ coverage.xml
 *.swp
 *.swo
 *~
+
+# Local MLflow tracking
+mlflow.db*
+mlruns/
