@@ -484,10 +484,19 @@ class TabularNetRegressor(BaseEstimator, RegressorMixin):
 
 
     def score(self, X, y):
-        # Negative RMSE score (higher needs to be better)
-        y_pred = self.predict(X)
-        y = self.fix_array(y)
-        return -np.sqrt(np.mean((y_pred - y)**2))
+        """Negative RMSE over paired observations, with one column per output."""
+        predicted = np.asarray(self.predict(X), dtype=np.float64)
+        actual = np.asarray(y, dtype=np.float64)
+        if predicted.ndim == 1:
+            predicted = predicted[:, None]
+        if actual.ndim == 1:
+            actual = actual[:, None]
+        if predicted.ndim != 2 or actual.shape != predicted.shape or not actual.size:
+            raise ValueError(
+                f"Expected matching non-empty targets and predictions, "
+                f"got {actual.shape} and {predicted.shape}"
+            )
+        return -np.sqrt(np.mean(np.square(predicted - actual)))
 
     def get_hidden_state(self, X):
         check_is_fitted(self)
