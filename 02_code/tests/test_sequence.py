@@ -1,5 +1,6 @@
 import unittest
 
+import numpy as np
 import pandas as pd
 import torch
 
@@ -26,3 +27,24 @@ class SequenceTests(unittest.TestCase):
                 self.assertEqual(padded.grad[:, 2:].abs().sum().item(), 0)
                 with self.assertRaises(ValueError):
                     model(torch.zeros_like(alone))
+
+    def test_fitted_gru_and_shap_use_the_same_unpadded_inputs(self):
+        from utils.neural_networks import TabularNetRegressor
+        from utils.shap import ShapExplainer
+
+        torch.manual_seed(42)
+        rows = pd.DataFrame({"claim_no": [1, 2, 2, 3, 3], "amount": [0., 1., 2., 3., 4.]})
+        transform = Make3D(["amount"])
+        mixed = transform.transform(rows)
+        estimator = TabularNetRegressor(
+            BasicLogGRU, sequence_mask=True, max_iter=3, enable_shap=False, verbose=0
+        )
+        estimator.fit(mixed, pd.Series([1., 2., 3.]))
+        expected = estimator.predict(mixed)
+        self.assertAlmostEqual(estimator.predict(transform.transform(rows.iloc[:1]))[0],
+                               expected[0], places=5)
+        explanation = ShapExplainer(estimator.module_, mixed, ["amount"]).explain(
+            mixed, nsamples=16
+        )
+        np.testing.assert_allclose(np.exp(explanation.predictions), expected, rtol=1e-5)
+        self.assertEqual(explanation.plot_rows()[0].shape, (5, 1))
