@@ -1,21 +1,10 @@
-"""
-Neural Network Models for Claims Reserving
-
-File: tensorboard_utils.py
-
-This module contains helper functions to log modelling outputs in tensorboard used in the GRU framework
-for claims reserving modeling.
-
-The following classes are defined
-
-"""
+"""GRU diagnostics shared by TensorBoard and MLflow."""
 
 import pandas as pd
 import numpy as np
 from matplotlib import pyplot as plt
 
 import torch
-from torch.utils.tensorboard import SummaryWriter
 
 # Scikit-learn imports
 from sklearn.pipeline import Pipeline
@@ -27,26 +16,25 @@ from utils.shap import ShapExplainer, log_shap_explanations, create_background_d
 
 SEED = 42 
 rng = np.random.default_rng(SEED) 
-#writer = SummaryWriter()  
 
 
 #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #
-# Enhanced Tensorboard Outputs with SHAP Explanations
+# Experiment outputs with SHAP Explanations
 #
 #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-def generate_enhanced_tensorboard_outputs(model, dat, config: ExperimentConfig, writer: SummaryWriter):
+def generate_enhanced_tensorboard_outputs(model, dat, config: ExperimentConfig, writer):
     """
-    Generate comprehensive tensorboard outputs including SHAP explanations.
+    Generate model diagnostics including SHAP explanations.
     
     Args:
         model: Trained model pipeline
         dat: Original dataset
         config: Experiment configuration
-        writer : SummaryWriter, optional TensorBoard writer to log the figure
+        writer: TensorBoard or MLflow writer
     """
-    print("Generating enhanced tensorboard outputs...")
+    print("Generating enhanced experiment outputs...")
     youtput = config['data'].output_field
     
     # Training set analysis
@@ -57,31 +45,13 @@ def generate_enhanced_tensorboard_outputs(model, dat, config: ExperimentConfig, 
     # Generate predictions
     y_pred = model.predict(train)
     
-    # Merge predictions back into dataset
-    claim_nos_dedup = train["claim_no"].drop_duplicates()
-    claim_nos = train["claim_no"]
-    
-    if(len(claim_nos) == len(y_pred)):
-        pred_df = pd.DataFrame({
-            "claim_no": claim_nos.values,
-            "pred_claims": y_pred
-        })
-    elif(len(claim_nos_dedup) == len(y_pred)):
-        pred_df = pd.DataFrame({
-            "claim_no": claim_nos_dedup.values,
-            "pred_claims": y_pred
-        })
-    else:
-        print("Length of predictions does not match number of claim numbers.")
+    # Match Make3D's sorted group keys, even for shuffled input claims.
+    ids = train["claim_no"].drop_duplicates().sort_values()
+    pred_df = pd.DataFrame({"claim_no": ids.to_numpy(), "pred_claims": y_pred})
+    train_pred = train.drop(columns="pred_claims", errors="ignore").merge(
+        pred_df, on="claim_no", how="left", validate="many_to_one"
+    )
 
-    print(pred_df.shape)
-
-
-    if "pred_claims" in train.columns:
-        train = train.drop(columns=["pred_claims"])
-    
-    train_pred = train.merge(pred_df, on="claim_no", how="left")
-    
     # Feature engineering for analysis
     train_pred["log_pred_claims"] = train_pred["pred_claims"].apply(lambda x: np.log(x+1))
     train_pred["log_actual"] = train_pred[youtput].apply(lambda x: np.log(x+1))
@@ -104,10 +74,10 @@ def generate_enhanced_tensorboard_outputs(model, dat, config: ExperimentConfig, 
             X_transformed = feature_pipeline.transform(train_features)
             
             # Convert to tensor
-            X_tensor = torch.tensor(X_transformed, dtype=torch.float32)
+            X_tensor = torch.as_tensor(X_transformed, dtype=torch.float32)
             
             # Create SHAP explainer
-            background_data = create_background_dataset(X_tensor, n_samples=100)
+            background_data = X_tensor  # Select length-matched references inside ShapExplainer.
             feature_names = config['data'].features
             shap_explainer = ShapExplainer(nn_model, background_data, feature_names)
             
@@ -117,13 +87,13 @@ def generate_enhanced_tensorboard_outputs(model, dat, config: ExperimentConfig, 
             sample_indices = rng.choice(len(X_tensor), sample_size, replace=False)
             X_sample = X_tensor[sample_indices]
             
-            # Log SHAP explanations to tensorboard
+            # Log SHAP explanations to the experiment
             log_shap_explanations(
                 writer, shap_explainer, X_sample, epoch=config['training'].nn_iter,  # Use high epoch number for final analysis
                 prefix="Final_Model_SHAP", max_samples=sample_size
             )
             
-            print("SHAP explanations logged to tensorboard successfully!")
+            print("SHAP explanations logged to the experiment successfully!")
             
         except Exception as e:
             print(f"Warning: Failed to generate SHAP explanations: {e}")
@@ -149,10 +119,10 @@ def create_actual_vs_expected_plot(data, actual_col, predicted_col, title,
         Column name for predicted values (y-axis)
     title : str
         Title for the plot
-    writer : SummaryWriter, optional
-        TensorBoard writer to log the figure
+    writer : experiment writer, optional
+        Experiment writer to log the figure
     tag : str, optional
-        Tag for TensorBoard logging (required if writer is provided)
+        Tag for experiment logging (required if writer is provided)
     max_val : float, default 3000000
         Maximum value for the diagonal reference line
     fontsize : int, default 15
@@ -171,7 +141,7 @@ def create_actual_vs_expected_plot(data, actual_col, predicted_col, title,
     ax.set_ylabel('Expected', fontsize=fontsize)
     ax.set_title(title, fontsize=fontsize)
     
-    # Log to tensorboard if writer and tag provided
+    # Log to the experiment if writer and tag provided
     if writer is not None and tag is not None:
         writer.add_figure(tag, fig)
     

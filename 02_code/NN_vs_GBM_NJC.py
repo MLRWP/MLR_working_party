@@ -10,7 +10,7 @@ import plotly.io as pio
 
 # PyTorch imports
 import torch
-from torch.utils.tensorboard import SummaryWriter
+from utils.tracking import create_writer
 
 
 # Scikit-learn imports
@@ -30,9 +30,10 @@ import shap
 from utils.config import load_config_from_yaml
 from utils.neural_networks import TabularNetRegressor, FeedForwardNet, ColumnKeeper
 from utils.data_engineering import load_data, process_data_davide
+from utils.valuation import KEYS, comparison_rows, ultimate_summary, valuation_frame
 from utils.excel import save_df_to_excel
 from utils.charts import chart_epoch_loss, chart_dual_QQ
-from utils.shap import create_background_dataset  
+
 
 
 # Load from YAML file
@@ -44,7 +45,7 @@ pprint.pprint(config)
 pd.options.display.float_format = '{:,.2f}'.format
 
 # Ensure matplotlib uses the positron backend for interactive plots
-matplotlib.use('module://positron.matplotlib_backend') # Or 'inline' if using a notebook console
+matplotlib.use('Agg')  # Headless script, notebook sets its own backend
 
 SEED = config['training'].seed 
 rng = np.random.default_rng(SEED) 
@@ -53,8 +54,6 @@ rng = np.random.default_rng(SEED)
 timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 run_name = f"FFNN_vs_GBM_experiment_NJC_{timestamp}"  # Customize as needed
 
-# Initialize TensorBoard writer
-writer = SummaryWriter(log_dir=f"runs/{run_name}")
 log_filename = f"logs/{run_name}.xlsx"
 
 
@@ -158,18 +157,18 @@ assert list(b - a) == []
 assert list(a - b) == []
 
 nn_train_full = all_data.loc[all_data.train_ind == 1].loc[lambda df: ~np.isnan(df.payment_period_as_at)]        # Filter out invalid payment period as at
-nn_test = all_data.loc[all_data.train_ind == 0].loc[lambda df: df.payment_period_as_at==(config['data'].cutoff + 1)].fillna(0)       # As at balance date
+cutoff = config['data'].cutoff
+nn_test = valuation_frame(dat, cutoff)
+# Keep realised payments separate from the model inputs.
+forecast_results = nn_test[KEYS].merge(
+    dat[KEYS + ["payment_size"]], on=KEYS, how="left", validate="one_to_one"
+)
 features = data_cols + ["backdate_periods"]
 
 nn_train = nn_train_full.groupby(["claim_no", "development_period"]).sample(n=1, random_state=42)
 nn_train.index.size == dat[dat.train_ind==1].index.size
 
-nn_dat = pd.concat([nn_train.assign(train_ind=True), nn_test.assign(train_ind=False)])
-# Run below instead to not use these ideas for now:
-# nn_train = dat.loc[dat.train_ind == 1]
-# nn_test = dat.loc[dat.train_ind == 0]
 
-features = data_cols + ["backdate_periods"]
 
 
 #Sampling to reduce increase in batch size due to data augmentation
@@ -259,13 +258,14 @@ def build_ffnn_pipeline(model):
     )
 
 
-# Don't log to tensorboard in CV (because sklearn can't pickle the writer object)
+# Don't log in CV (because sklearn can't pickle the writer object)
 # Don't use n_jobs >1 as sklearn can't read from utils when parallelizing
 model_ffnn_detailed = build_ffnn_pipeline(
     RandomizedSearchCV(
         TabularNetRegressor(FeedForwardNet, device="cpu"),
         parameters_nn,
         n_jobs=1,  # Run in parallel (small model)
+        scoring="neg_root_mean_squared_error",
         n_iter=config['training'].cv_runs, # Models train slowly, so try only a few models
         cv=RollingOriginSplit(5,5).split(groups=nn_train.payment_period),
         random_state=42
@@ -301,54 +301,46 @@ config['training'].enable_shap
 config['tensorboard'].shap_log_frequency
 config['training'].nn_iter
 
-# Refit best model for longer iters
-model_ffnn_detailed = build_ffnn_pipeline(
-    TabularNetRegressor(
-        FeedForwardNet, 
-        l1_penalty=bst_det["l1_penalty"],
-        weight_decay=bst_det["weight_decay"],  
-        n_hidden=bst_det["n_hidden"],   
-        dropout=bst_det["dropout"],                             
-        max_iter=config['training'].nn_iter, 
-        max_lr=bst_det["max_lr"],                
-        batch_function=claim_sampler if use_batching_logic else None,                
-        rebatch_every_iter=config['training'].mdn_iter/10,  # takes over 1s to resample so iterate a few epochs per resample,
-        enable_shap=config['training'].enable_shap,
-        shap_log_frequency=config['tensorboard'].shap_log_frequency,
-        device = "cpu",
-        seed=SEED,
-        config = config,
-        writer=writer,  # TensorBoard writer                
+with create_writer(config, run_name) as writer:
+    # Refit best model for longer iters
+    model_ffnn_detailed = build_ffnn_pipeline(
+        TabularNetRegressor(
+            FeedForwardNet,
+            l1_penalty=bst_det["l1_penalty"],
+            weight_decay=bst_det["weight_decay"],
+            n_hidden=bst_det["n_hidden"],
+            dropout=bst_det["dropout"],
+            max_iter=config['training'].nn_iter,
+            max_lr=bst_det["max_lr"],
+            batch_function=claim_sampler if use_batching_logic else None,
+            rebatch_every_iter=config['training'].mdn_iter/10,  # takes over 1s to resample so iterate a few epochs per resample,
+            enable_shap=config['training'].enable_shap,
+            shap_log_frequency=config['tensorboard'].shap_log_frequency,
+            device = "cpu",
+            seed=SEED,
+            config = config,
+            writer=writer,
+        )
     )
-)
 
-if use_batching_logic:
-    model_ffnn_detailed.fit(
-        nn_train_full,
-        nn_train_full.loc[:, ["payment_size"]]
-    )
-else: 
-    model_ffnn_detailed.fit(
-        nn_train,
-        nn_train.loc[:, ["payment_size"]]
-    )
+    if use_batching_logic:
+        model_ffnn_detailed.fit(
+            nn_train_full,
+            nn_train_full.loc[:, ["payment_size"]]
+        )
+    else:
+        model_ffnn_detailed.fit(
+            nn_train,
+            nn_train.loc[:, ["payment_size"]]
+        )
 
 
 
 # Access the model data
 regressor_model = model_ffnn_detailed["model"]
 
-# Assuming you have your test data loaded and handled correctly
-if use_batching_logic:
-    X_test = nn_test
-    y_test = nn_test.loc[:, ["payment_size"]]
-else: 
-    X_test = nn_test
-    y_test = nn_test.loc[:, ["payment_size"]]
-
-
-# 2. Trasforma i dati di test usando solo i passaggi di pre-processing della pipeline
-
+X_test = nn_test[features]
+y_test = forecast_results[["payment_size"]]
 
 transformer_pipeline = Pipeline(
     steps=[
@@ -394,32 +386,24 @@ fig.show()
 
 # QQ plot for test set
 
-# Function to make a dataset with train payments and test predictions, and resulting triangle
-def make_pred_set_and_triangle(individual_model, train, test):
-    dat_model_pred = pd.concat(
-        [
-            train,
-            test.assign(payment_size = individual_model.predict(test))
-        ], 
-        axis="rows"
-    )
-    dat_model_pred["payment_size_cumulative"] = (
-        dat_model_pred[["claim_no", "payment_size"]].groupby('claim_no').cumsum()
-    )
+# Use actual historical cash and only fixed-date predictions for the future.
+forecast_results["pred_ffnn_claims"] = model_ffnn_detailed.predict(X_test)
+dat_ffnn_det_pred = pd.concat([
+    dat.loc[dat.payment_period <= cutoff, KEYS + ["occurrence_period", "development_period", "payment_size"]],
+    nn_test[KEYS + ["occurrence_period", "development_period"]].assign(
+        payment_size=forecast_results["pred_ffnn_claims"]
+    ),
+], ignore_index=True).sort_values(KEYS)
+dat_ffnn_det_pred["payment_size_cumulative"] = (
+    dat_ffnn_det_pred.groupby("claim_no")["payment_size"].cumsum()
+)
+triangle_ffnn_detailed = (
+    dat_ffnn_det_pred.groupby(
+        ["occurrence_period", "development_period", "payment_period"], as_index=False
+    )[["payment_size_cumulative", "payment_size"]].sum()
+)
 
-    triangle_model_ind = (dat_model_pred
-        .groupby(["occurrence_period", "development_period", "payment_period"], as_index=False)
-        .agg({"payment_size_cumulative": "sum", "payment_size": "sum"})
-        .sort_values(by=["occurrence_period", "development_period"])
-    )
-
-    return dat_model_pred, triangle_model_ind
-
-
-dat_ffnn_det_pred, triangle_ffnn_detailed = make_pred_set_and_triangle(model_ffnn_detailed, nn_train, nn_test)
-
-dat["pred_ffnn_claims"] = model_ffnn_detailed.predict(dat)
-test_data = dat.loc[dat.train_ind == 0].copy()
+test_data = forecast_results.copy()
 test_data["pred_ffnn_claims_quantile"] = pd.qcut(test_data["pred_ffnn_claims"], 5000, labels=False, duplicates='drop')  # Group the test set predictions into 5000 quantiles
 X_sum_test = test_data.groupby("pred_ffnn_claims_quantile").agg("mean").reset_index()  # Calculate the mean for each quantile in the test set
 
@@ -457,6 +441,7 @@ gradient_boosting = Pipeline(
                   HistGradientBoostingRegressor(verbose=1),
                   parameters_gbm,
                   n_jobs=-1, # Run in parallel
+                  scoring="neg_root_mean_squared_error",
                   n_iter=config['training'].cv_runs, # Models train slowly, so try only a few models
                   cv=RollingOriginSplit(5,5).split(groups=nn_train.payment_period),
                   random_state=0)),
@@ -501,9 +486,8 @@ fig = chart_epoch_loss(
 fig.show()
 
 
-dat["pred_gbm_claims"] = gradient_boosting.predict(dat)
-
-test_data = dat.loc[dat.train_ind == 0].copy()
+forecast_results["pred_gbm_claims"] = gradient_boosting.predict(X_test)
+test_data = forecast_results.copy()
 test_data["pred_gbm_claims_quantile"] = pd.qcut(test_data["pred_gbm_claims"], 5000, labels=False, duplicates='drop') # Group the test set predictions into 1000 quantiles
 X_sum_test = test_data.groupby("pred_gbm_claims_quantile").agg("mean").reset_index() # Calculate the mean for each quantile in the test set
 
@@ -524,13 +508,11 @@ fig.show()
 feature_names_FFNN = features 
 best_model_FFNN = model_ffnn_detailed["model"]
 
-X_processed_FFNN = model_ffnn_detailed["zero_to_one_2"].transform(
-    model_ffnn_detailed["scaler"].transform(nn_train)
-)
-
-X_tensor_processed_FFNN = torch.from_numpy(X_processed_FFNN).to(best_model_FFNN.device)
-background_data_FFNN = create_background_dataset(X_tensor_processed_FFNN, n_samples=1000)
-X_processed_1000_FFNN = background_data_FFNN.cpu().numpy()
+# Keep one set of source positions across FFNN and GBM explanations.
+shap_rows = nn_train.sample(n=min(len(nn_train), config["training"].shap_max_samples),
+                            random_state=SEED)
+sample_ffnn = model_ffnn_detailed[:-1].transform(shap_rows)
+background_ffnn = sample_ffnn[:config["training"].shap_background_samples]
 
 
 def predict_fn_log(X):
@@ -547,8 +529,8 @@ def predict_fn_log(X):
 
 # SHAP
 
-explainer_FFNN = shap.KernelExplainer(predict_fn_log, X_processed_1000_FFNN)
-shap_values_FFNN = explainer_FFNN.shap_values(X_processed_1000_FFNN)
+explainer_FFNN = shap.KernelExplainer(predict_fn_log, background_ffnn)
+shap_values_FFNN = explainer_FFNN.shap_values(sample_ffnn)
 
 
 
@@ -567,7 +549,7 @@ print(shap_df_FFNN.head(10))
 
 # Plot 
 plt.figure(figsize=(14, 10))
-shap.summary_plot(shap_values_FFNN, X_processed_1000_FFNN, 
+shap.summary_plot(shap_values_FFNN, sample_ffnn, 
                  feature_names=feature_names_FFNN, show=False)
 plt.title('SHAP Feature Importance - Neural Network', fontsize=16)
 plt.tight_layout()
@@ -575,7 +557,7 @@ plt.show()
 
 # Bar plot
 plt.figure(figsize=(12, 8))
-shap.summary_plot(shap_values_FFNN, X_processed_1000_FFNN, 
+shap.summary_plot(shap_values_FFNN, sample_ffnn, 
                  feature_names=feature_names_FFNN, plot_type="bar", show=False)
 plt.title('SHAP Feature Importance (Bar Plot)', fontsize=16)
 plt.tight_layout()
@@ -584,30 +566,17 @@ plt.show()
 
 # GBM SHAP
 
-def create_sample_dataset(X: pd.DataFrame, n_samples: int = 100):
-    """
-    Create background dataset for SHAP explainer from training data.
-    """
-    if X.shape[0] > n_samples:
-        SEED = 42 
-        rng = np.random.default_rng(SEED) 
-        
-        indices = rng.choice(X.shape[0], size=n_samples, replace=False)
-        return X.iloc[indices]  # Changed from X[indices] to X.iloc[indices]
-    else:
-        return X
-
-nn_train_1000 = create_sample_dataset(nn_train, 1000)
+# Use the very same sampled observations for both models.
 
 
 best_model_GBM = gradient_boosting["gbm"].best_estimator_
-X_processed_GBM = gradient_boosting["keep"].transform(nn_train_1000)
+X_processed_GBM = gradient_boosting["keep"].transform(shap_rows)
 
 # SHAP expaliner creation
 explainer_GBM = shap.Explainer(best_model_GBM, X_processed_GBM)
 
 # SHAP Calculation
-shap_values_GBM = explainer_GBM(X_processed_GBM)  # Prime 1000 osservazioni
+shap_values_GBM = explainer_GBM(X_processed_GBM)
 
 plt.figure(figsize=(10, 8))
 shap.summary_plot(shap_values_GBM, X_processed_GBM, show=False)
@@ -624,32 +593,26 @@ plt.show()
 
 # SHAP waterfalll for first obs
 
-# 1. Generate the explanation for the first observation
-# We use the explainer you already created
-first_obs_processed = X_processed_1000_FFNN[0:1] # Keep as 2D array
-shap_values_single = explainer_FFNN.shap_values(first_obs_processed)
-
-# 2. Manually create the Explanation object
-# KernelExplainer.shap_values returns a list for multi-output or a numpy array.
-# We need to extract the base value (expected_value) from the explainer.
+# Display exactly the transformed observation whose log prediction was explained.
 exp = shap.Explanation(
-    values=shap_values_single[0], 
-    base_values=explainer_FFNN.expected_value, 
-    data=X_processed_FFNN[0], 
-    feature_names=feature_names_FFNN
+    values=shap_values_FFNN[0],
+    base_values=explainer_FFNN.expected_value,
+    data=sample_ffnn[0],
+    feature_names=feature_names_FFNN,
 )
+np.testing.assert_allclose(exp.base_values + exp.values.sum(),
+                           predict_fn_log(sample_ffnn[:1])[0], atol=1e-5)
 
-# 3. Plot the waterfall
 plt.figure(figsize=(10, 6))
 shap.plots.waterfall(exp, show=False)
-plt.title('SHAP FFNN Waterfall prediction plot for row 0')
+plt.title('FFNN log prediction for the first sampled observation')
 plt.tight_layout()
 plt.show()
 
 
 # Waterfall plot for the first observation
 shap.plots.waterfall(shap_values_GBM[0], show=False)
-plt.title('SHAP GBM Waterfall prediction plot for row 0 ')
+plt.title('GBM raw log prediction for the first sampled observation')
 plt.tight_layout()
 plt.show()
 
@@ -700,7 +663,8 @@ dat_with_cl['cl_cumulative_prediction'] = dat_with_cl['cl_ultimate_prediction'] 
 dat_with_cl['cl_incr_prediction'] = dat_with_cl['cl_cumulative_prediction'] - dat_with_cl.groupby('claim_no')['cl_cumulative_prediction'].shift(1).fillna(0)
 
 
-# Create the final granular dataset with all predictions
+# Compare identical reported claims and periods for every model.
+dat_with_cl = comparison_rows(dat_with_cl, forecast_results, cutoff)
 granular_predictions = dat_with_cl[[
     'claim_no', 'occurrence_period', 'development_period',
     'payment_period', 'payment_size', 'train_ind',
@@ -717,7 +681,7 @@ granular_predictions['paid_to_valn_date'] = granular_predictions['actual_payment
 granular_predictions.loc[granular_predictions['train_ind'] == False, 'paid_to_valn_date'] = 0
 
 print("Final Granular Dataset with All Model Predictions:")
-display(granular_predictions.head())
+print(granular_predictions.head())
 
 
 
@@ -727,21 +691,10 @@ display(granular_predictions.head())
 #
 #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-# need to change this to be better paids vs ults etc.
+# Positive reserve errors indicate forecasts above observed outstanding payments.
+df_ultimate_summary = ultimate_summary(granular_predictions, cutoff)
 
-
-# Filter for test data only (the part of the triangle we are predicting)
-#test_data = granular_predictions[granular_predictions['train_ind'] == False].copy()
-
-df_ultimate_summary = granular_predictions.groupby('occurrence_period').agg({
-    'paid_to_valn_date': 'sum',
-    'actual_payment_incremental': 'sum',
-    'chain_ladder_prediction_incremental': 'sum',
-    'ffnn_prediction_incremental': 'sum',
-    'gbm_prediction_incremental': 'sum'
-}).reset_index()
-
-df_ultimate_summary
+print(df_ultimate_summary)
 
 #
 ## Individual Claim Level Loss
@@ -792,10 +745,10 @@ else:
     }, index=['Total RMSE'])
 
     print("\n## Overall Performance Summary\n")
-    display(total_rmse)
+    print(total_rmse)
 
 print("## RMSE by Occurrence Period (on test data)\n")
-display(rmse_by_period)
+print(rmse_by_period)
 
 #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #

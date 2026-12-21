@@ -8,6 +8,8 @@ dependencies = [
     "chainladder==0.8.26",
     "ipykernel>=7.2.0",
     "matplotlib==3.10.8",
+    "mlflow>=3.5,<4",
+    "nbformat>=5.10,<6",
     "numpy==2.3.3",
     "openpyxl==3.1.5",
     "pandas==2.3.3",
@@ -16,6 +18,7 @@ dependencies = [
     "pyyaml==6.0.3",
     "scikit-learn==1.7.2",
     "shap==0.50.0",
+    "setuptools<82",  # TensorBoard 2.20 imports pkg_resources
     "tensorboard==2.20.0",
     "tensorflow==2.20.0",
     "torch==2.10.0",

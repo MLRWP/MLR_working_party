@@ -1,4 +1,5 @@
-experiment_name: gru_experiment_20251009_153924
+experiment_name: GRU_NJC
+logging_backend: tensorboard  # tensorboard or mlflow
 run_timestamp: '20251009_153924'
 
 data:
